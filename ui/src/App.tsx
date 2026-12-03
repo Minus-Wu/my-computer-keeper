@@ -105,12 +105,22 @@ const TREEMAP_COLORS = [
   'bg-teal-500/80 border-teal-300/40',
 ];
 
+const isVirtualDiskPath = (p?: string | null): boolean =>
+  Boolean(p && /\.vhdx?$/i.test(p));
+
+const normalizeUserPathInput = (raw: string): string => {
+  const trimmed = raw.trim().replace(/^"(.*)"$/, '$1').trim();
+  return /^[a-zA-Z]:$/.test(trimmed) ? `${trimmed}\\` : trimmed;
+};
+
 export function App() {
   const [locale, setLocale] = useState<string>(detectLocale);
   const t = useCallback(
     (key: string, params?: TranslateParams) => translate(locale, key, params),
     [locale]
   );
+  const spaceAnalysisFailedMsgRef = useRef<string>('');
+  spaceAnalysisFailedMsgRef.current = t("空間分析失敗");
   const tx = useCallback(
     (text: string | null | undefined) => translateBackend(locale, text),
     [locale]
@@ -151,6 +161,12 @@ export function App() {
   const [drives, setDrives] = useState<DriveInfo[]>([]);
   const [currentPath, setCurrentPath] = useState<string>('');
   const [pathInput, setPathInput] = useState<string>('');
+  const didInitRef = useRef<boolean>(false);
+  const currentPathRef = useRef<string>('');
+  const treeSizePathRef = useRef<string>('');
+  const directoryRequestIdRef = useRef<number>(0);
+  const previewRequestIdRef = useRef<number>(0);
+  currentPathRef.current = currentPath;
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
@@ -200,6 +216,7 @@ export function App() {
 
   // 2. TreeSize 狀態
   const [treeSizePath, setTreeSizePath] = useState<string>('');
+  treeSizePathRef.current = treeSizePath;
   const [treeSizeReport, setTreeSizeReport] = useState<TreeSizeReport | null>(
     null
   );
@@ -304,10 +321,15 @@ export function App() {
 
   // 載入磁碟機清單與初始目錄
   const loadDirectory = useCallback(async (targetPath?: string): Promise<string | undefined> => {
+    const reqId = ++directoryRequestIdRef.current;
     setLoading(true);
     setErrorBanner(null);
     try {
       const data = await keeperApi.listDirectory(targetPath);
+      if (reqId !== directoryRequestIdRef.current) {
+        return undefined;
+      }
+      currentPathRef.current = data.current_path;
       setListing(data);
       setCurrentPath(data.current_path);
       setPathInput(data.current_path);
@@ -316,39 +338,53 @@ export function App() {
       setSyncRightPath((prev) => prev || data.current_path);
       setOpsTargetPath((prev) => prev || data.current_path);
       setSelectedEntry(null);
+      const previewReqId = ++previewRequestIdRef.current;
       keeperApi
         .previewEntry(data.current_path)
         .then((p) => {
+          if (previewReqId !== previewRequestIdRef.current) return;
           setGeneralPreview(p);
           setImagePreview(null);
         })
-        .catch(() => setGeneralPreview(null));
+        .catch(() => {
+          if (previewReqId !== previewRequestIdRef.current) return;
+          setGeneralPreview(null);
+        });
       return data.current_path;
     } catch (err) {
-      notifyError(err);
+      if (reqId === directoryRequestIdRef.current) {
+        notifyError(err);
+      }
       return undefined;
     } finally {
-      setLoading(false);
+      if (reqId === directoryRequestIdRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   // 當選擇檔案或資料夾時，自動載入全方位預覽（資料夾說明、圖片、純文字、PDF、ZIP、影音、Hex 等）
   const handleSelectEntry = async (entry: FileEntry, forceNetwork = false) => {
+    const previewReqId = ++previewRequestIdRef.current;
     setSelectedEntry(entry);
     setCopiedText(false);
     setTextViewMode('raw');
     setPreviewLoading(true);
     try {
       const preview = await keeperApi.previewEntry(entry.path, forceNetwork);
+      if (previewReqId !== previewRequestIdRef.current) return;
       setGeneralPreview(preview);
       setImagePreview(preview.image_preview);
       setImageZoom(100);
     } catch (err) {
+      if (previewReqId !== previewRequestIdRef.current) return;
       notifyError(err);
       setGeneralPreview(null);
       setImagePreview(null);
     } finally {
-      setPreviewLoading(false);
+      if (previewReqId === previewRequestIdRef.current) {
+        setPreviewLoading(false);
+      }
     }
   };
 
@@ -373,7 +409,8 @@ export function App() {
   // TreeSize 分析（支援非同步即時進度與快取防重掃描）
   const runTreeSize = useCallback(
     async (overridePath?: string, forceRefresh = false) => {
-      const target = overridePath ?? treeSizePath ?? currentPath;
+      const target =
+        overridePath ?? (treeSizePathRef.current || currentPathRef.current);
       if (!target) return;
       const key = normalizePathKey(target);
       if (!forceRefresh && treeSizeCacheRef.current.has(key)) {
@@ -434,7 +471,7 @@ export function App() {
               treeSizePollTimerRef.current = null;
               activeTreeSizeScanIdRef.current = null;
               setTreeSizeLoading(false);
-              notifyError(state.error ?? t("空間分析失敗"));
+              notifyError(state.error ?? spaceAnalysisFailedMsgRef.current);
             }
           } catch {
             // 輪詢網路波動不中斷
@@ -446,10 +483,12 @@ export function App() {
         notifyError(err);
       }
     },
-    [treeSizePath, currentPath, stopTreeSizePolling]
+    [stopTreeSizePolling]
   );
 
   useEffect(() => {
+    if (didInitRef.current) return;
+    didInitRef.current = true;
     keeperApi
       .getDrives()
       .then(setDrives)
@@ -514,6 +553,7 @@ export function App() {
   }, [treeSizeParentPath, treeSizeLoading, handleTreeSizeGoParent, loadDirectory]);
 
   const handleSelectFileFromTopList = async (path: string, name: string, sizeBytes: number) => {
+    const previewReqId = ++previewRequestIdRef.current;
     try {
       setPreviewLoading(true);
       setSelectedEntry({
@@ -529,16 +569,23 @@ export function App() {
         category: 'other',
       });
       const p = await keeperApi.previewEntry(path);
+      if (previewReqId !== previewRequestIdRef.current) return;
       setGeneralPreview(p);
       if (/\.(png|jpe?g|gif|webp|bmp|ico|svg)$/i.test(name)) {
-        keeperApi.previewImage(path).then(setImagePreview).catch(() => {});
+        keeperApi.previewImage(path).then((img) => {
+          if (previewReqId === previewRequestIdRef.current) {
+            setImagePreview(img);
+          }
+        }).catch(() => {});
       } else {
         setImagePreview(null);
       }
     } catch {
       // ignore
     } finally {
-      setPreviewLoading(false);
+      if (previewReqId === previewRequestIdRef.current) {
+        setPreviewLoading(false);
+      }
     }
   };
 
@@ -572,6 +619,10 @@ export function App() {
               freed: formatBytes(Math.max(0, status.size_before_bytes - after)),
             })
           );
+          treeSizeCacheRef.current.clear();
+          if (currentPathRef.current) {
+            void loadDirectory(currentPathRef.current);
+          }
         } else if (status.state === 'failed') {
           notifyError(status.message);
         }
@@ -582,7 +633,7 @@ export function App() {
     };
     timer = setTimeout(poll, 500);
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [vhdxJob?.state, t]);
+  }, [vhdxJob?.state, t, loadDirectory]);
 
   useEffect(() => {
     if (vhdxJob?.state !== 'running') return;
@@ -1016,6 +1067,35 @@ export function App() {
         </div>
       )}
 
+      {/* 全域 VHDX / VHD 壓縮狀態與環境復原提示橫幅 */}
+      {(vhdxJob?.state === 'running' || vhdxJob?.recovery_required) && (
+        <div className="flex items-center gap-2 px-5 py-2.5 bg-cyan-950/50 border-b border-cyan-600/40 text-cyan-200 text-xs shrink-0">
+          <RefreshCw
+            className={`w-4 h-4 text-cyan-400 shrink-0 ${
+              vhdxJob.state === 'running' ? 'animate-spin' : ''
+            }`}
+          />
+          <span>
+            {vhdxJob.recovery_required
+              ? t("環境尚未完全復原。可在此重試啟動，不會再次壓縮磁碟。")
+              : t("虛擬磁碟壓縮進行中，請勿啟動 WSL / Docker...")}
+          </span>
+          <span className="font-mono text-slate-400 truncate">{vhdxJob.path}</span>
+          <button
+            type="button"
+            onClick={() =>
+              handleCompactVhdx(
+                vhdxJob.path,
+                vhdxJob.path.split(/[\\/]/).pop() ?? vhdxJob.path
+              )
+            }
+            className="shrink-0 underline font-medium text-cyan-300 hover:text-white cursor-pointer"
+          >
+            {t("開啟壓縮精靈")}
+          </button>
+        </div>
+      )}
+
       {/* 網路磁碟機「有限功能」安全降級橫幅（當目前路徑位於網路磁碟或啟用檢測時顯示） */}
       {activeCapabilities.map((caps, index) => caps.is_network_drive && (
         <div key={index} className="bg-amber-950/60 border-b border-amber-700/60 px-5 py-2.5 text-xs text-amber-200 flex flex-col gap-1">
@@ -1218,10 +1298,18 @@ export function App() {
               {/* 路徑導覽與工具列 */}
               <div className="p-3 border-b border-slate-800 bg-slate-900/40 flex flex-wrap items-center gap-2">
                 <button
-                  onClick={() =>
-                    listing?.parent_path && loadDirectory(listing.parent_path)
+                  onClick={() => {
+                    if (explorerViewMode === 'treesize' && treeSizeParentPath) {
+                      handleTreeSizeGoParentAndSync();
+                    } else if (listing?.parent_path) {
+                      loadDirectory(listing.parent_path);
+                    }
+                  }}
+                  disabled={
+                    explorerViewMode === 'treesize'
+                      ? !treeSizeParentPath && !listing?.parent_path
+                      : !listing?.parent_path
                   }
-                  disabled={!listing?.parent_path}
                   className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200"
                   title={t("回上一層目錄")}
                 >
@@ -1231,15 +1319,17 @@ export function App() {
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
-                    loadDirectory(pathInput);
+                    const normalized = normalizeUserPathInput(pathInput);
+                    if (!normalized) return;
+                    loadDirectory(normalized);
                     if (explorerViewMode === 'treesize') {
-                      setTreeSizePath(pathInput);
-                      const key = normalizePathKey(pathInput);
+                      setTreeSizePath(normalized);
+                      const key = normalizePathKey(normalized);
                       if (treeSizeCacheRef.current.has(key)) {
                         setTreeSizeReport(treeSizeCacheRef.current.get(key)!);
                       } else {
                         setTreeSizeReport(null);
-                        runTreeSize(pathInput, false);
+                        runTreeSize(normalized, false);
                       }
                     }
                   }}
@@ -1321,7 +1411,7 @@ export function App() {
                               const key = normalizePathKey(target);
                               if (treeSizeCacheRef.current.has(key)) {
                                 setTreeSizeReport(treeSizeCacheRef.current.get(key)!);
-                              } else if (!treeSizeLoading) {
+                              } else if (!treeSizeLoading || normalizePathKey(treeSizeScanTarget) !== key) {
                                 runTreeSize(target, false);
                               }
                             }
@@ -1392,6 +1482,9 @@ export function App() {
                               onClick={() => handleSelectEntry(item)}
                               onDoubleClick={() => {
                                 if (item.is_dir) loadDirectory(item.path);
+                                else if (isVirtualDiskPath(item.path)) {
+                                  handleCompactVhdx(item.path, item.name);
+                                }
                               }}
                               className={`cursor-pointer transition-colors ${
                                 isSelected
@@ -1442,6 +1535,25 @@ export function App() {
                                     <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 border border-purple-500/30 shrink-0">
                                       {t("ZIP 壓縮")}
                                     </span>
+                                  )}
+                                  {!item.is_dir && isVirtualDiskPath(item.path) && (
+                                    <button
+                                      type="button"
+                                      disabled={vhdxJob?.state === 'running'}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleCompactVhdx(item.path, item.name);
+                                      }}
+                                      title={t("壓縮虛擬磁碟（需要系統管理員權限）")}
+                                      className="flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/40 text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shrink-0"
+                                    >
+                                      <Minimize2 className="w-3 h-3" />
+                                      <span>
+                                        {vhdxJob?.state === 'running' && vhdxJob.path === item.path
+                                          ? t("壓縮中...")
+                                          : t("壓縮")}
+                                      </span>
+                                    </button>
                                   )}
                                 </div>
                               </td>
@@ -1537,15 +1649,6 @@ export function App() {
                       </div>
                     )}
                   </div>
-
-                  {(vhdxJob?.state === 'running' || vhdxJob?.recovery_required) && (
-                    <div className="flex items-center gap-2 p-3.5 rounded-xl bg-cyan-950/40 border border-cyan-600/40 text-cyan-200 text-xs">
-                      <RefreshCw className="w-4 h-4 text-cyan-400 animate-spin shrink-0" />
-                      <span>{vhdxJob.recovery_required ? t("環境尚未完全復原。可在此重試啟動，不會再次壓縮磁碟。") : t("虛擬磁碟壓縮進行中，請勿啟動 WSL / Docker...")}</span>
-                      <span className="font-mono text-slate-400 truncate">{vhdxJob.path}</span>
-                      <button type="button" onClick={() => handleCompactVhdx(vhdxJob.path, vhdxJob.path)} className="shrink-0 underline">{t("開啟壓縮精靈")}</button>
-                    </div>
-                  )}
 
                   {/* 掃描進行中狀態（隱藏下方舊結果並呈現即時動態進度） */}
                   {treeSizeLoading && (
@@ -1786,7 +1889,7 @@ export function App() {
                                   </div>
                                 </div>
                                 <div className="flex items-center gap-2 shrink-0">
-                                  {/\.vhdx?$/i.test(f.path) && (
+                                  {isVirtualDiskPath(f.path) && (
                                     <button
                                       type="button"
                                       disabled={vhdxJob?.state === 'running'}
@@ -2031,6 +2134,23 @@ export function App() {
                         >
                           <Folder className="w-3.5 h-3.5" />
                           <span>{t("開啟")}</span>
+                        </button>
+                      )}
+
+                      {previewTarget.isEntry && !previewTarget.isDir && isVirtualDiskPath(previewTarget.path) && (
+                        <button
+                          type="button"
+                          disabled={vhdxJob?.state === 'running'}
+                          onClick={() => handleCompactVhdx(previewTarget.path, previewTarget.name)}
+                          className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-cyan-500/20 text-cyan-200 border border-cyan-500/40 hover:bg-cyan-500/30 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-semibold transition-colors cursor-pointer"
+                          title={t("壓縮虛擬磁碟（需要系統管理員權限）")}
+                        >
+                          <Minimize2 className="w-3.5 h-3.5" />
+                          <span>
+                            {vhdxJob?.state === 'running' && vhdxJob.path === previewTarget.path
+                              ? t("壓縮中...")
+                              : t("壓縮")}
+                          </span>
                         </button>
                       )}
 
@@ -2650,6 +2770,35 @@ export function App() {
                             </div>
                           )}
                         </div>
+
+                        {isVirtualDiskPath(generalPreview.path) && (
+                          <div className="p-3.5 rounded-xl bg-cyan-950/30 border border-cyan-500/40 flex items-center justify-between gap-3">
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-cyan-200">
+                                {t("虛擬磁碟壓縮精靈")}
+                              </div>
+                              <div className="text-[11px] text-slate-400 mt-0.5">
+                                {t("壓縮虛擬磁碟（需要系統管理員權限）")}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={vhdxJob?.state === 'running'}
+                              onClick={() =>
+                                handleCompactVhdx(generalPreview.path, generalPreview.name)
+                              }
+                              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shrink-0"
+                            >
+                              <Minimize2 className="w-3.5 h-3.5" />
+                              <span>
+                                {vhdxJob?.state === 'running' &&
+                                vhdxJob.path === generalPreview.path
+                                  ? t("壓縮中...")
+                                  : t("開啟壓縮精靈")}
+                              </span>
+                            </button>
+                          </div>
+                        )}
 
                         {/* Hex Dump 視窗 */}
                         <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 font-mono text-[10px] max-h-80 overflow-auto">
