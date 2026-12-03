@@ -34,9 +34,15 @@ pub struct CompactStep {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompactEnvironment {
     pub docker_running: bool,
+    #[serde(default)]
+    pub docker_available: bool,
+    #[serde(default)]
+    pub wsl_available: bool,
     pub wsl_distributions: Vec<String>,
     #[serde(skip)]
     docker_exe: Option<std::path::PathBuf>,
+    #[serde(skip)]
+    docker_cli: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,18 +240,34 @@ fn run_workflow(job: &mut Job, environment: &impl Environment, publish: impl Fn(
         .cloned()
         .collect();
     let mut ready = true;
-    if snapshot.docker_running {
+    if snapshot.docker_running && snapshot.docker_available {
         // A failed stop can still partially shut down the environment.
         job.restore_docker = true;
         ready = run_step(job, "stop_docker", &publish, || {
             environment.stop_docker(&snapshot)
         });
+    } else if snapshot.docker_running {
+        step(
+            job,
+            "stop_docker",
+            StepState::Skipped,
+            "找不到 Docker Desktop 執行檔或指令工具，已略過停止，完成後也不會重新啟動。".into(),
+        );
     } else {
         step(job, "stop_docker", StepState::Skipped, String::new());
     }
     if ready {
-        // Capture before Docker stops: its shutdown may also stop user distributions.
-        ready = run_step(job, "stop_wsl", &publish, || environment.stop_wsl());
+        if snapshot.wsl_available {
+            // Capture before Docker stops: its shutdown may also stop user distributions.
+            ready = run_step(job, "stop_wsl", &publish, || environment.stop_wsl());
+        } else {
+            step(
+                job,
+                "stop_wsl",
+                StepState::Skipped,
+                "找不到 WSL 或尚未啟用，已略過停止，完成後也不會啟動。".into(),
+            );
+        }
     }
     if ready {
         let path = job.status.path.clone();
@@ -433,7 +455,7 @@ mod windows {
             .collect())
     }
 
-    fn docker_processes() -> Result<Vec<PathBuf>, String> {
+    fn docker_processes() -> Vec<Option<PathBuf>> {
         let mut system = sysinfo::System::new();
         system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
         system
@@ -447,50 +469,94 @@ mod windows {
                         .to_string_lossy()
                         .eq_ignore_ascii_case("com.docker.backend.exe")
             })
-            .map(|p| {
-                p.exe()
-                    .map(Path::to_path_buf)
-                    .ok_or_else(|| "找不到 Docker Desktop 執行檔，無法安全復原環境。".to_string())
-            })
+            .map(|p| p.exe().map(Path::to_path_buf))
             .collect()
+    }
+
+    fn docker_install_pair(root_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+        let exe = root_dir.join("Docker Desktop.exe");
+        let cli = root_dir.join("resources").join("bin").join("docker.exe");
+        if exe.is_file() && cli.is_file() {
+            Some((exe, cli))
+        } else {
+            None
+        }
+    }
+
+    fn find_docker_install(
+        process_paths: &[PathBuf],
+        fallback_dirs: &[PathBuf],
+    ) -> Option<(PathBuf, PathBuf)> {
+        for proc_path in process_paths {
+            for dir in proc_path.ancestors().skip(1).take(4) {
+                if let Some(pair) = docker_install_pair(dir) {
+                    return Some(pair);
+                }
+            }
+        }
+        for dir in fallback_dirs {
+            if let Some(pair) = docker_install_pair(dir) {
+                return Some(pair);
+            }
+        }
+        None
+    }
+
+    fn default_docker_fallback_dirs() -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        for env_key in ["ProgramFiles", "ProgramW6432"] {
+            if let Some(base) = std::env::var_os(env_key) {
+                dirs.push(PathBuf::from(base).join("Docker").join("Docker"));
+            }
+        }
+        dirs.push(PathBuf::from(r"C:\Program Files\Docker\Docker"));
+        dirs
     }
 
     fn docker_cli(snapshot: &CompactEnvironment) -> Result<PathBuf, String> {
         snapshot
-            .docker_exe
-            .as_ref()
-            .and_then(|exe| exe.parent())
-            .map(|dir| dir.join("resources").join("bin").join("docker.exe"))
+            .docker_cli
+            .clone()
             .filter(|path| path.is_file())
+            .or_else(|| {
+                snapshot
+                    .docker_exe
+                    .as_ref()
+                    .and_then(|exe| exe.parent())
+                    .map(|dir| dir.join("resources").join("bin").join("docker.exe"))
+                    .filter(|path| path.is_file())
+            })
             .ok_or_else(|| "找不到 Docker Desktop 指令工具，請確認安裝完整。".into())
     }
 
     impl Environment for NativeEnvironment {
         fn inspect(&self) -> Result<CompactEnvironment, String> {
-            let processes = docker_processes()?;
+            let processes = docker_processes();
             let running = !processes.is_empty();
-            let exe = processes
-                .iter()
-                .find(|p| {
-                    p.file_name()
-                        .is_some_and(|n| n.eq_ignore_ascii_case("Docker Desktop.exe"))
-                })
-                .cloned()
-                .or_else(|| {
-                    processes.first().and_then(|p| p.parent()).and_then(|p| {
-                        p.ancestors()
-                            .take(3)
-                            .map(|dir| dir.join("Docker Desktop.exe"))
-                            .find(|p| p.is_file())
-                    })
-                });
-            if running && exe.is_none() {
-                return Err("找不到 Docker Desktop 執行檔，無法安全復原環境。".into());
-            }
+            let (docker_available, docker_exe, docker_cli) = if running {
+                let process_paths: Vec<PathBuf> = processes.into_iter().flatten().collect();
+                match find_docker_install(&process_paths, &default_docker_fallback_dirs()) {
+                    Some((exe, cli)) => (true, Some(exe), Some(cli)),
+                    None => (false, None, None),
+                }
+            } else {
+                (false, None, None)
+            };
+            let (wsl_available, wsl_distributions) = if !wsl_exe().is_file() {
+                (false, Vec::new())
+            } else {
+                match running_distributions() {
+                    Ok(list) => (true, list),
+                    Err(_) => (false, Vec::new()),
+                }
+            };
             Ok(CompactEnvironment {
                 docker_running: running,
-                docker_exe: exe,
-                wsl_distributions: running_distributions()?,
+                docker_available,
+                docker_exe,
+                docker_cli,
+                wsl_available,
+                wsl_distributions,
             })
         }
 
@@ -499,7 +565,7 @@ mod windows {
             run(&cli, &["desktop", "stop", "--timeout", "60"], 75)
                 .map_err(|e| format!("無法正常結束 Docker Desktop；請確認版本支援 docker desktop stop，或結束後在精靈重試：{e}"))?;
             let started = Instant::now();
-            while !docker_processes()?.is_empty() {
+            while !docker_processes().is_empty() {
                 if started.elapsed() > Duration::from_secs(30) {
                     return Err("Docker Desktop 仍在執行，已中止壓縮。".into());
                 }
@@ -542,7 +608,7 @@ mod windows {
 
         fn start_docker(&self, snapshot: &CompactEnvironment) -> Result<(), String> {
             let cli = docker_cli(snapshot)?;
-            if docker_processes()?.is_empty() {
+            if docker_processes().is_empty() {
                 let exe = snapshot.docker_exe.as_ref().ok_or_else(|| {
                     "找不到 Docker Desktop 執行檔，無法安全復原環境。".to_string()
                 })?;
@@ -579,7 +645,7 @@ mod windows {
 
     #[cfg(test)]
     mod tests {
-        use super::decode;
+        use super::{decode, find_docker_install};
         #[test]
         fn decodes_wsl_unicode_output() {
             let text = "Ubuntu\r\n\u{6e2c}\u{8a66}\r\n";
@@ -589,6 +655,41 @@ mod windows {
                 .collect::<Vec<_>>();
             assert_eq!(decode(&bytes), text);
             assert_eq!(decode(b"Ubuntu\n"), "Ubuntu\n");
+        }
+
+        #[test]
+        fn resolves_docker_install_from_nested_process_paths() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("Docker").join("Docker");
+            let frontend = root.join("frontend");
+            let resources = root.join("resources");
+            let bin = resources.join("bin");
+            std::fs::create_dir_all(&frontend).unwrap();
+            std::fs::create_dir_all(&bin).unwrap();
+            let root_exe = root.join("Docker Desktop.exe");
+            let frontend_exe = frontend.join("Docker Desktop.exe");
+            let backend_exe = resources.join("com.docker.backend.exe");
+            let cli_exe = bin.join("docker.exe");
+            std::fs::write(&root_exe, b"").unwrap();
+            std::fs::write(&frontend_exe, b"").unwrap();
+            std::fs::write(&backend_exe, b"").unwrap();
+            std::fs::write(&cli_exe, b"").unwrap();
+
+            assert_eq!(
+                find_docker_install(std::slice::from_ref(&frontend_exe), &[]),
+                Some((root_exe.clone(), cli_exe.clone()))
+            );
+            assert_eq!(
+                find_docker_install(std::slice::from_ref(&backend_exe), &[]),
+                Some((root_exe.clone(), cli_exe.clone()))
+            );
+            assert_eq!(
+                find_docker_install(&[], std::slice::from_ref(&root)),
+                Some((root_exe, cli_exe.clone()))
+            );
+
+            std::fs::remove_file(&cli_exe).unwrap();
+            assert_eq!(find_docker_install(&[frontend_exe], &[root]), None);
         }
     }
 }
@@ -624,8 +725,21 @@ mod tests {
         calls: RefCell<Vec<String>>,
         failures: Vec<String>,
         docker: bool,
+        docker_available: bool,
+        wsl_available: bool,
+        wsl_distributions: Vec<String>,
     }
     impl Fake {
+        fn new(failures: Vec<String>, docker: bool, docker_available: bool) -> Self {
+            Self {
+                calls: RefCell::new(Vec::new()),
+                failures,
+                docker,
+                docker_available,
+                wsl_available: true,
+                wsl_distributions: vec!["Ubuntu".into(), "docker-desktop".into()],
+            }
+        }
         fn call(&self, name: &str) -> Result<(), String> {
             self.calls.borrow_mut().push(name.into());
             if self.failures.iter().any(|f| f == name) {
@@ -640,8 +754,11 @@ mod tests {
             self.call("inspect")?;
             Ok(CompactEnvironment {
                 docker_running: self.docker,
-                wsl_distributions: vec!["Ubuntu".into(), "docker-desktop".into()],
+                docker_available: self.docker_available,
+                wsl_available: self.wsl_available,
+                wsl_distributions: self.wsl_distributions.clone(),
                 docker_exe: None,
+                docker_cli: None,
             })
         }
         fn stop_docker(&self, _: &CompactEnvironment) -> Result<(), String> {
@@ -674,11 +791,7 @@ mod tests {
     fn completes_in_order_and_skips_docker_internal_distribution() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut job = test_job(file.path().to_str().unwrap());
-        let fake = Fake {
-            calls: RefCell::new(Vec::new()),
-            failures: Vec::new(),
-            docker: true,
-        };
+        let fake = Fake::new(Vec::new(), true, true);
         run_workflow(&mut job, &fake, |_| {});
         assert_eq!(
             *fake.calls.borrow(),
@@ -699,21 +812,13 @@ mod tests {
     fn failure_restores_environment_and_retry_never_compacts_again() {
         for failure in ["stop_wsl", "compact"] {
             let mut job = test_job("unused");
-            let fake = Fake {
-                calls: RefCell::new(Vec::new()),
-                failures: vec![failure.into(), "start_wsl".into()],
-                docker: true,
-            };
+            let fake = Fake::new(vec![failure.into(), "start_wsl".into()], true, true);
             run_workflow(&mut job, &fake, |_| {});
             assert_eq!(job.status.state, VhdxCompactState::Failed);
             assert!(job.status.recovery_required);
             assert!(!job.restore_docker);
             assert!(fake.calls.borrow().iter().any(|c| c == "start_docker"));
-            let retry = Fake {
-                calls: RefCell::new(Vec::new()),
-                failures: Vec::new(),
-                docker: true,
-            };
+            let retry = Fake::new(Vec::new(), true, true);
             restore_environment(&mut job, &retry, &|_| {});
             finish(&mut job);
             assert_eq!(*retry.calls.borrow(), ["start_wsl"]);
@@ -725,11 +830,7 @@ mod tests {
     #[test]
     fn failed_docker_stop_does_not_shutdown_wsl_or_compact() {
         let mut job = test_job("unused");
-        let fake = Fake {
-            calls: RefCell::new(Vec::new()),
-            failures: vec!["stop_docker".into()],
-            docker: true,
-        };
+        let fake = Fake::new(vec!["stop_docker".into()], true, true);
         run_workflow(&mut job, &fake, |_| {});
         assert_eq!(
             *fake.calls.borrow(),
@@ -742,11 +843,7 @@ mod tests {
     fn does_not_start_docker_when_it_was_not_running() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut job = test_job(file.path().to_str().unwrap());
-        let fake = Fake {
-            calls: RefCell::new(Vec::new()),
-            failures: Vec::new(),
-            docker: false,
-        };
+        let fake = Fake::new(Vec::new(), false, false);
         run_workflow(&mut job, &fake, |_| {});
         assert_eq!(
             *fake.calls.borrow(),
@@ -756,23 +853,95 @@ mod tests {
     }
 
     #[test]
-    fn successful_compaction_can_retry_failed_restoration_to_completion() {
+    fn does_not_start_wsl_when_no_wsl_was_running() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut job = test_job(file.path().to_str().unwrap());
         let fake = Fake {
-            calls: RefCell::new(Vec::new()),
-            failures: vec!["start_docker".into()],
-            docker: true,
+            wsl_distributions: Vec::new(),
+            ..Fake::new(Vec::new(), false, false)
         };
+        run_workflow(&mut job, &fake, |_| {});
+        assert_eq!(*fake.calls.borrow(), ["inspect", "stop_wsl", "compact"]);
+        assert_eq!(job.status.state, VhdxCompactState::Succeeded);
+        assert!(!job.status.recovery_required);
+        let start_wsl = job
+            .status
+            .steps
+            .iter()
+            .find(|s| s.id == "start_wsl")
+            .unwrap();
+        assert_eq!(start_wsl.state, StepState::Skipped);
+    }
+
+    #[test]
+    fn skips_wsl_stop_and_start_when_wsl_unavailable() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut job = test_job(file.path().to_str().unwrap());
+        let fake = Fake {
+            wsl_available: false,
+            wsl_distributions: Vec::new(),
+            ..Fake::new(Vec::new(), false, false)
+        };
+        run_workflow(&mut job, &fake, |_| {});
+        assert_eq!(*fake.calls.borrow(), ["inspect", "compact"]);
+        assert_eq!(job.status.state, VhdxCompactState::Succeeded);
+        assert!(!job.status.recovery_required);
+        let stop_wsl = job
+            .status
+            .steps
+            .iter()
+            .find(|s| s.id == "stop_wsl")
+            .unwrap();
+        assert_eq!(stop_wsl.state, StepState::Skipped);
+        assert!(!stop_wsl.message.is_empty());
+        let start_wsl = job
+            .status
+            .steps
+            .iter()
+            .find(|s| s.id == "start_wsl")
+            .unwrap();
+        assert_eq!(start_wsl.state, StepState::Skipped);
+    }
+
+    #[test]
+    fn skips_docker_stop_and_restart_when_docker_unavailable() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut job = test_job(file.path().to_str().unwrap());
+        let fake = Fake::new(Vec::new(), true, false);
+        run_workflow(&mut job, &fake, |_| {});
+        assert_eq!(
+            *fake.calls.borrow(),
+            ["inspect", "stop_wsl", "compact", "start_wsl"]
+        );
+        assert_eq!(job.status.state, VhdxCompactState::Succeeded);
+        assert!(!job.status.recovery_required);
+        let stop_docker = job
+            .status
+            .steps
+            .iter()
+            .find(|s| s.id == "stop_docker")
+            .unwrap();
+        assert_eq!(stop_docker.state, StepState::Skipped);
+        assert!(!stop_docker.message.is_empty());
+        let start_docker = job
+            .status
+            .steps
+            .iter()
+            .find(|s| s.id == "start_docker")
+            .unwrap();
+        assert_eq!(start_docker.state, StepState::Skipped);
+    }
+
+    #[test]
+    fn successful_compaction_can_retry_failed_restoration_to_completion() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut job = test_job(file.path().to_str().unwrap());
+        let fake = Fake::new(vec!["start_docker".into()], true, true);
         run_workflow(&mut job, &fake, |_| {});
         assert!(job.status.compact_completed);
         assert!(job.status.recovery_required);
         assert_eq!(job.status.state, VhdxCompactState::Failed);
-        let retry = Fake {
-            calls: RefCell::new(Vec::new()),
-            failures: Vec::new(),
-            docker: true,
-        };
+        let retry = Fake::new(Vec::new(), true, true);
         restore_environment(&mut job, &retry, &|_| {});
         finish(&mut job);
         assert_eq!(*retry.calls.borrow(), ["start_docker"]);
@@ -783,11 +952,7 @@ mod tests {
     #[test]
     fn preflight_failure_changes_nothing() {
         let mut job = test_job("unused");
-        let fake = Fake {
-            calls: RefCell::new(Vec::new()),
-            failures: vec!["inspect".into()],
-            docker: true,
-        };
+        let fake = Fake::new(vec!["inspect".into()], true, true);
         run_workflow(&mut job, &fake, |_| {});
         assert_eq!(*fake.calls.borrow(), ["inspect"]);
         assert!(!job.status.recovery_required);

@@ -602,6 +602,7 @@ mod tests {
         assert_eq!(data["steps"].as_array().unwrap().len(), 6);
         assert_eq!(data["steps"][3]["id"], "compact");
         assert!(data["environment"].get("docker_exe").is_none());
+        assert!(data["environment"].get("docker_cli").is_none());
         let recovery = dispatch_command("retry_vhdx_restore", &json!({}));
         assert_eq!(recovery["ok"], false);
         assert!(recovery["error"].as_str().is_some());

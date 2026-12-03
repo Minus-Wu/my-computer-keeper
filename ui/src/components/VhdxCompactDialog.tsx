@@ -143,7 +143,15 @@ export function VhdxCompactDialog({ path, name, job, t, tx, onJob, onClose }: Pr
         {inspecting && <p role="status" className="text-sm text-cyan-300">{t("正在檢查 Docker／WSL 環境...")}</p>}
         {snapshot && (
           <div className="text-sm space-y-1">
-            <p>{t("Docker Desktop：{state}", { state: snapshot.docker_running ? t("執行中，將停止並重新啟動") : t("未執行，將略過") })}</p>
+            <p>
+              {t("Docker Desktop：{state}", {
+                state: !snapshot.docker_running
+                  ? t("未執行，將略過")
+                  : snapshot.docker_available
+                    ? t("執行中，將停止並重新啟動")
+                    : t("找不到執行檔或指令工具，將略過且不重新啟動"),
+              })}
+            </p>
             <p className="break-all">{t("原本執行中的 WSL：{names}", { names: snapshot.wsl_distributions.join(', ') || t("無") })}</p>
           </div>
         )}
@@ -160,7 +168,15 @@ export function VhdxCompactDialog({ path, name, job, t, tx, onJob, onClose }: Pr
                   <span className="flex-1">{index + 1}. {label}</span>
                   <span className="text-xs text-slate-400">{stateLabels[state]}</span>
                 </div>
-                {step?.message && <p className="mt-2 text-xs text-rose-300 whitespace-pre-wrap break-all">{tx(step.message)}</p>}
+                {step?.message && (
+                  <p
+                    className={`mt-2 text-xs whitespace-pre-wrap break-all ${
+                      state === 'failed' ? 'text-rose-300' : 'text-amber-300'
+                    }`}
+                  >
+                    {tx(step.message)}
+                  </p>
+                )}
               </li>
             );
           })}

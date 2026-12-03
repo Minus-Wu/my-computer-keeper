@@ -473,6 +473,8 @@ export type VhdxCompactState = 'idle' | 'running' | 'succeeded' | 'failed';
 
 export interface CompactEnvironment {
   docker_running: boolean;
+  docker_available: boolean;
+  wsl_available: boolean;
   wsl_distributions: string[];
 }
 
