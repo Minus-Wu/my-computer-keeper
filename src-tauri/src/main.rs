@@ -606,6 +606,18 @@ mod tests {
         let recovery = dispatch_command("retry_vhdx_restore", &json!({}));
         assert_eq!(recovery["ok"], false);
         assert!(recovery["error"].as_str().is_some());
+        let docker_stop = dispatch_command(
+            "resolve_vhdx_docker_stop",
+            &json!({ "action": "check_stopped" }),
+        );
+        assert_eq!(docker_stop["ok"], false);
+        assert!(docker_stop["error"].as_str().is_some());
+        let prune_invalid = dispatch_command(
+            "prune_docker_data",
+            &json!({ "mode": "invalid" }),
+        );
+        assert_eq!(prune_invalid["ok"], false);
+        assert!(prune_invalid["error"].as_str().is_some());
         let invalid = dispatch_command("compact_vhdx", &json!({ "path": "" }));
         assert_eq!(invalid["ok"], false);
         assert_eq!(dispatch_command("compact_vhdx_status", &json!({}))["data"]["state"], "idle");

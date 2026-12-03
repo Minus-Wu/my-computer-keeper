@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ProcessTable } from './components/ProcessTable';
 import { VhdxCompactDialog } from './components/VhdxCompactDialog';
+import { DockerCleanupPanel } from './components/DockerCleanupPanel';
 import {
   availableLocales,
   detectLocale,
@@ -497,7 +498,11 @@ export function App() {
       .getCompactVhdxStatus()
       .then((job) => {
         setVhdxJob(job);
-        if (job.state === 'running' || job.recovery_required) {
+        if (
+          job.state === 'running' ||
+          job.state === 'waiting_for_docker_stop' ||
+          job.recovery_required
+        ) {
           setVhdxTarget({ path: job.path, name: job.path.split(/[\\/]/).pop() ?? job.path });
         }
       })
@@ -591,7 +596,11 @@ export function App() {
 
 
   const handleCompactVhdx = (path: string, name: string) => {
-    if (vhdxJob?.state === 'running' || vhdxJob?.recovery_required) {
+    if (
+      vhdxJob?.state === 'running' ||
+      vhdxJob?.state === 'waiting_for_docker_stop' ||
+      vhdxJob?.recovery_required
+    ) {
       setVhdxTarget({ path: vhdxJob.path, name: vhdxJob.path.split(/[\\/]/).pop() ?? vhdxJob.path });
       return;
     }
@@ -1068,7 +1077,9 @@ export function App() {
       )}
 
       {/* 全域 VHDX / VHD 壓縮狀態與環境復原提示橫幅 */}
-      {(vhdxJob?.state === 'running' || vhdxJob?.recovery_required) && (
+      {(vhdxJob?.state === 'running' ||
+        vhdxJob?.state === 'waiting_for_docker_stop' ||
+        vhdxJob?.recovery_required) && (
         <div className="flex items-center gap-2 px-5 py-2.5 bg-cyan-950/50 border-b border-cyan-600/40 text-cyan-200 text-xs shrink-0">
           <RefreshCw
             className={`w-4 h-4 text-cyan-400 shrink-0 ${
@@ -1076,9 +1087,11 @@ export function App() {
             }`}
           />
           <span>
-            {vhdxJob.recovery_required
-              ? t("環境尚未完全復原。可在此重試啟動，不會再次壓縮磁碟。")
-              : t("虛擬磁碟壓縮進行中，請勿啟動 WSL / Docker...")}
+            {vhdxJob.state === 'waiting_for_docker_stop'
+              ? t("正在等待 Docker Desktop 關閉，請開啟精靈繼續或取消。")
+              : vhdxJob.recovery_required
+                ? t("環境尚未完全復原。可在此重試啟動，不會再次壓縮磁碟。")
+                : t("虛擬磁碟壓縮進行中，請勿啟動 WSL / Docker...")}
           </span>
           <span className="font-mono text-slate-400 truncate">{vhdxJob.path}</span>
           <button
@@ -3292,6 +3305,13 @@ export function App() {
                   </button>
                 </div>
               </div>
+
+              <DockerCleanupPanel
+                autoLoad={false}
+                disabled={vhdxJob?.state === 'running'}
+                t={t}
+                tx={tx}
+              />
 
               {/* 開發建置垃圾結果 */}
               {junkReport && (

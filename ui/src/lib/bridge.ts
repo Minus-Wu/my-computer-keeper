@@ -2,6 +2,10 @@ import type {
   CompactEnvironment,
   CompareMode,
   DirectoryListing,
+  DockerDiskUsageReport,
+  DockerPruneMode,
+  DockerPruneResult,
+  DockerStopAction,
   DriveInfo,
   DuplicateScanReport,
   GeneralItemPreview,
@@ -154,6 +158,12 @@ export const keeperApi = {
     invokeKeeper<CompactEnvironment>('inspect_compact_environment'),
   retryVhdxRestore: () =>
     invokeKeeper<VhdxCompactStatus>('retry_vhdx_restore'),
+  resolveVhdxDockerStop: (action: DockerStopAction) =>
+    invokeKeeper<VhdxCompactStatus>('resolve_vhdx_docker_stop', { action }),
+  inspectDockerDiskUsage: () =>
+    invokeKeeper<DockerDiskUsageReport>('inspect_docker_disk_usage'),
+  pruneDockerData: (mode: DockerPruneMode) =>
+    invokeKeeper<DockerPruneResult>('prune_docker_data', { mode }),
 };
 
 export function formatBytes(bytes: number): string {

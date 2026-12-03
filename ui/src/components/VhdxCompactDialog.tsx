@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Circle, RefreshCw, X, XCircle } from 'lucide-react';
 import { formatBytes, keeperApi } from '../lib/bridge';
-import type { CompactEnvironment, VhdxCompactStatus } from '../types/keeper';
+import { DockerCleanupPanel } from './DockerCleanupPanel';
+import type { CompactEnvironment, DockerStopAction, VhdxCompactStatus } from '../types/keeper';
 import type { TranslateParams } from '../i18n';
 
 interface Props {
@@ -22,8 +23,10 @@ export function VhdxCompactDialog({ path, name, job, t, tx, onJob, onClose }: Pr
   const [uncertain, setUncertain] = useState(false);
   const [acknowledged, setAcknowledged] = useState(false);
   const [inspectRevision, setInspectRevision] = useState(0);
+  const [dockerPruning, setDockerPruning] = useState(false);
   const panel = useRef<HTMLDivElement>(null);
-  const busy = submitting || uncertain || job?.state === 'running';
+  const busy = submitting || uncertain || dockerPruning || job?.state === 'running';
+  const waitingDocker = job?.state === 'waiting_for_docker_stop';
   const hasJob = job && job.state !== 'idle';
   const labels = {
     inspect: t("檢查環境與記錄原始狀態"),
@@ -36,6 +39,7 @@ export function VhdxCompactDialog({ path, name, job, t, tx, onJob, onClose }: Pr
   const stateLabels = {
     pending: t("等待中"),
     running: t("進行中"),
+    waiting: t("等待操作"),
     succeeded: t("完成"),
     skipped: t("略過"),
     failed: t("失敗"),
@@ -68,7 +72,7 @@ export function VhdxCompactDialog({ path, name, job, t, tx, onJob, onClose }: Pr
       try {
         const status = await keeperApi.getCompactVhdxStatus();
         if (cancelled) return;
-        if (status.path === path && (status.state === 'running' || status.recovery_required || hasJob)) onJob(status);
+        if (status.path === path && (status.state === 'running' || status.state === 'waiting_for_docker_stop' || status.recovery_required || hasJob)) onJob(status);
         setUncertain(false);
       } catch (err) {
         if (!cancelled) {
@@ -90,6 +94,19 @@ export function VhdxCompactDialog({ path, name, job, t, tx, onJob, onClose }: Pr
     } catch (err) {
       setError(String(err));
       // A lost response does not imply the backend did not admit the job.
+      setUncertain(true);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+  const resolveDockerStop = async (action: DockerStopAction) => {
+    if (submitting) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      onJob(await keeperApi.resolveVhdxDockerStop(action));
+    } catch (err) {
+      setError(String(err));
       setUncertain(true);
     } finally {
       setSubmitting(false);
@@ -155,6 +172,16 @@ export function VhdxCompactDialog({ path, name, job, t, tx, onJob, onClose }: Pr
             <p className="break-all">{t("原本執行中的 WSL：{names}", { names: snapshot.wsl_distributions.join(', ') || t("無") })}</p>
           </div>
         )}
+        {!hasJob && snapshot?.docker_running && snapshot?.docker_available && (
+          <DockerCleanupPanel
+            compact
+            autoLoad
+            disabled={busy}
+            t={t}
+            tx={tx}
+            onBusyChange={setDockerPruning}
+          />
+        )}
         <ol className="space-y-3">
           {Object.entries(labels).map(([id, label], index) => {
             const step = hasJob ? job.steps.find((item) => item.id === id) : null;
@@ -163,15 +190,20 @@ export function VhdxCompactDialog({ path, name, job, t, tx, onJob, onClose }: Pr
               <li key={id} className="rounded-xl bg-slate-950/50 p-3 border border-slate-800">
                 <div className="flex items-center gap-3 text-sm">
                   {state === 'running' ? <RefreshCw className="w-4 h-4 animate-spin text-cyan-300" /> :
-                    state === 'succeeded' ? <CheckCircle2 className="w-4 h-4 text-emerald-300" /> :
-                      state === 'failed' ? <XCircle className="w-4 h-4 text-rose-300" /> : <Circle className="w-4 h-4 text-slate-500" />}
+                    state === 'waiting' ? <AlertTriangle className="w-4 h-4 text-amber-300" /> :
+                      state === 'succeeded' ? <CheckCircle2 className="w-4 h-4 text-emerald-300" /> :
+                        state === 'failed' ? <XCircle className="w-4 h-4 text-rose-300" /> : <Circle className="w-4 h-4 text-slate-500" />}
                   <span className="flex-1">{index + 1}. {label}</span>
                   <span className="text-xs text-slate-400">{stateLabels[state]}</span>
                 </div>
                 {step?.message && (
                   <p
                     className={`mt-2 text-xs whitespace-pre-wrap break-all ${
-                      state === 'failed' ? 'text-rose-300' : 'text-amber-300'
+                      state === 'failed'
+                        ? 'text-rose-300'
+                        : state === 'waiting'
+                          ? 'text-amber-300'
+                          : 'text-slate-400'
                     }`}
                   >
                     {tx(step.message)}
@@ -194,7 +226,12 @@ export function VhdxCompactDialog({ path, name, job, t, tx, onJob, onClose }: Pr
             )}
           </div>
         )}
-        {hasJob && !busy && (
+        {waitingDocker && !busy && (
+          <div role="status" className="rounded-xl p-3 text-sm bg-amber-950/40 border border-amber-700/60 text-amber-200 space-y-1">
+            <p>{t("Docker Desktop 尚未完全關閉（可能仍在退出中，或需要手動關閉）。您可選擇繼續等待、重試關閉指令，或手動從系統匣／工作管理員退出 Docker Desktop 後點擊「我已關閉，檢查並繼續」。")}</p>
+          </div>
+        )}
+        {hasJob && !busy && !waitingDocker && (
           <div role="status" className={`rounded-xl p-3 text-sm ${job.state === 'succeeded' ? 'bg-emerald-950/40 text-emerald-200' : 'bg-rose-950/40 text-rose-200'}`}>
             <p>{job.state === 'succeeded' ? t("壓縮與環境復原已完成") : job.compact_completed ? t("磁碟已壓縮，但部分步驟未完成") : t("壓縮未完成，請查看各步驟的錯誤")}</p>
             {job.compact_completed && job.size_after_bytes != null && (
@@ -216,7 +253,15 @@ export function VhdxCompactDialog({ path, name, job, t, tx, onJob, onClose }: Pr
         )}
         <div className="flex flex-wrap justify-end gap-3">
           {!hasJob && error && <button type="button" disabled={busy || inspecting} onClick={() => setInspectRevision((value) => value + 1)} className="px-4 py-2 rounded-lg bg-slate-800 disabled:opacity-40">{t("重新檢查")}</button>}
-          {hasJob && job.recovery_required && <button type="button" disabled={busy} onClick={() => void start(true)} className="px-4 py-2 rounded-lg bg-amber-800 disabled:opacity-40">{t("重試環境復原")}</button>}
+          {waitingDocker && (
+            <>
+              <button type="button" disabled={busy} onClick={() => void resolveDockerStop('check_stopped')} className="px-4 py-2 rounded-lg bg-cyan-700 hover:bg-cyan-600 text-white disabled:opacity-40">{t("我已關閉，檢查並繼續")}</button>
+              <button type="button" disabled={busy} onClick={() => void resolveDockerStop('wait_stop')} className="px-4 py-2 rounded-lg bg-indigo-800 hover:bg-indigo-700 text-white disabled:opacity-40">{t("繼續等待關閉")}</button>
+              <button type="button" disabled={busy} onClick={() => void resolveDockerStop('retry_stop')} className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40">{t("重試關閉 Docker")}</button>
+              <button type="button" disabled={busy} onClick={() => void resolveDockerStop('cancel')} className="px-4 py-2 rounded-lg bg-rose-900 hover:bg-rose-800 text-rose-100 disabled:opacity-40">{t("取消並復原環境")}</button>
+            </>
+          )}
+          {hasJob && job.recovery_required && !waitingDocker && <button type="button" disabled={busy} onClick={() => void start(true)} className="px-4 py-2 rounded-lg bg-amber-800 disabled:opacity-40">{t("重試環境復原")}</button>}
           {hasJob && job.state === 'failed' && !job.recovery_required && <button type="button" disabled={busy} onClick={() => { onJob(null); setAcknowledged(false); }} className="px-4 py-2 rounded-lg bg-slate-800">{t("重新壓縮")}</button>}
           {!hasJob && <button type="button" disabled={busy || inspecting || !environment || !acknowledged} onClick={() => void start(false)} className="px-4 py-2 rounded-lg bg-cyan-700 disabled:opacity-40">{t("開始壓縮流程")}</button>}
           <button type="button" disabled={busy} onClick={onClose} className="px-4 py-2 rounded-lg bg-slate-800 disabled:opacity-40">{hasJob ? t("關閉") : t("取消")}</button>

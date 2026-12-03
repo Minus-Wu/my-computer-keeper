@@ -18,7 +18,10 @@ use keeper_core::taskmgr::{
     get_system_snapshot, kill_process, list_port_bindings, PortBindingEntry, SystemSnapshot,
 };
 use keeper_core::treesize::{ analyze_directory, TreeSizeReport };
-use keeper_core::vhdx::{compact_vhdx_status, inspect_compact_environment, retry_vhdx_restore, start_compact_vhdx};
+use keeper_core::vhdx::{
+    compact_vhdx_status, inspect_compact_environment, inspect_docker_disk_usage,
+    prune_docker_data, resolve_vhdx_docker_stop, retry_vhdx_restore, start_compact_vhdx,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -280,6 +283,21 @@ pub fn dispatch_command(cmd: &str, payload: &Value) -> Value {
         }
         "inspect_compact_environment" => to_api_value(inspect_compact_environment()),
         "retry_vhdx_restore" => to_api_value(retry_vhdx_restore()),
+        "resolve_vhdx_docker_stop" => {
+            let action = payload
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            to_api_value(resolve_vhdx_docker_stop(action))
+        }
+        "inspect_docker_disk_usage" => to_api_value(inspect_docker_disk_usage()),
+        "prune_docker_data" => {
+            let mode = payload
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            to_api_value(prune_docker_data(mode))
+        }
         _ => json!({
             "ok": false,
             "data": null,

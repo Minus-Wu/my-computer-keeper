@@ -3,8 +3,10 @@ use crate::{KeeperError, KeeperResult};
 use std::path::Path;
 
 pub use crate::vhdx_workflow::{
-    compact_vhdx_status, inspect_compact_environment, retry_vhdx_restore, start_compact_vhdx,
-    VhdxCompactState, VhdxCompactStatus,
+    compact_vhdx_status, inspect_compact_environment, inspect_docker_disk_usage,
+    prune_docker_data, resolve_vhdx_docker_stop, retry_vhdx_restore, start_compact_vhdx,
+    DockerDiskUsageItem, DockerDiskUsageReport, DockerPruneResult, VhdxCompactState,
+    VhdxCompactStatus,
 };
 
 /// 主程式收到此參數時，以提權子行程身分執行壓縮並結束

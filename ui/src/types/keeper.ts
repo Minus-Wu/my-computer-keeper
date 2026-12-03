@@ -469,7 +469,18 @@ export interface SafeEjectReport {
   advisory: string[];
 }
 
-export type VhdxCompactState = 'idle' | 'running' | 'succeeded' | 'failed';
+export type VhdxCompactState =
+  | 'idle'
+  | 'running'
+  | 'waiting_for_docker_stop'
+  | 'succeeded'
+  | 'failed';
+
+export type DockerStopAction =
+  | 'check_stopped'
+  | 'wait_stop'
+  | 'retry_stop'
+  | 'cancel';
 
 export interface CompactEnvironment {
   docker_running: boolean;
@@ -486,11 +497,32 @@ export interface VhdxCompactStatus {
   message: string;
   steps: {
     id: 'inspect' | 'stop_docker' | 'stop_wsl' | 'compact' | 'start_wsl' | 'start_docker';
-    state: 'pending' | 'running' | 'succeeded' | 'skipped' | 'failed';
+    state: 'pending' | 'running' | 'waiting' | 'succeeded' | 'skipped' | 'failed';
     message: string;
   }[];
   progress_percent: number | null;
   compact_completed: boolean;
   recovery_required: boolean;
   environment: CompactEnvironment;
+}
+
+export interface DockerDiskUsageItem {
+  resource_type: string;
+  total_count: string;
+  active_count: string;
+  size: string;
+  reclaimable: string;
+}
+
+export interface DockerDiskUsageReport {
+  items: DockerDiskUsageItem[];
+}
+
+export type DockerPruneMode = 'builder' | 'system' | 'system_all';
+
+export interface DockerPruneResult {
+  mode: string;
+  reclaimed_summary: string;
+  raw_output: string;
+  updated_report?: DockerDiskUsageReport | null;
 }
