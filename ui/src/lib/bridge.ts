@@ -112,13 +112,23 @@ export const keeperApi = {
       max_processes: maxProcesses,
     }),
   killProcess: (pid: number) => invokeKeeper<string>('kill_process', { pid }),
+  elevatedKillProcess: (pid: number) =>
+    invokeKeeper<string>('elevated_kill_process', { pid }),
   listPorts: () => invokeKeeper<PortBindingEntry[]>('list_ports'),
   inspectLocks: (path: string) =>
     invokeKeeper<LockHunterReport>('inspect_locks', { path }),
+  elevatedInspectLocks: (path: string) =>
+    invokeKeeper<LockHunterReport>('elevated_inspect_locks', { path }),
+  closeLockHandles: (pid: number, path: string) =>
+    invokeKeeper<string>('close_lock_handles', { pid, path }),
+  elevatedCloseHandles: (pid: number, path: string) =>
+    invokeKeeper<string>('elevated_close_handles', { pid, path }),
   scheduleBootDelete: (path: string) =>
     invokeKeeper<string>('schedule_boot_delete', { path }),
   ejectDrive: (drive: string) =>
     invokeKeeper<SafeEjectReport>('eject_drive', { drive }),
+  elevatedEjectDrive: (drive: string) =>
+    invokeKeeper<SafeEjectReport>('elevated_eject_drive', { drive }),
   compareSync: (
     leftPath: string,
     rightPath: string,

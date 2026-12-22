@@ -480,6 +480,20 @@ fn main() {
         std::process::exit(keeper_core::vhdx::run_compact_worker(vhdx, result_file, progress_file));
     }
 
+    // UAC 提權後的 LockHunter 解鎖 / 安全彈出子行程：執行完即結束，不啟動 UI 服務
+    if args.get(1).map(String::as_str) == Some(keeper_core::lockhunter::LOCKHUNTER_WORKER_ARG) {
+        let action = args.get(2).map(String::as_str).unwrap_or_default();
+        let arg1 = args.get(3).map(String::as_str).unwrap_or_default();
+        let arg2 = args.get(4).map(String::as_str).unwrap_or_default();
+        let result_file = args.get(5).map(String::as_str).unwrap_or_default();
+        std::process::exit(keeper_core::lockhunter::run_lockhunter_worker(
+            action,
+            arg1,
+            arg2,
+            result_file,
+        ));
+    }
+
     #[cfg(windows)]
     try_attach_console();
 

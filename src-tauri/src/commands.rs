@@ -4,7 +4,9 @@ use keeper_core::explorer::{
     GeneralItemPreview, ImagePreviewResult,
 };
 use keeper_core::lockhunter::{
-    inspect_file_locks, safe_eject_drive, schedule_delete_on_reboot, LockHunterReport,
+    close_process_handles, elevated_close_process_handles, elevated_inspect_file_locks,
+    elevated_kill_process, elevated_safe_eject_drive, inspect_file_locks, safe_eject_drive,
+    schedule_delete_on_reboot, LockHunterReport,
 };
 use keeper_core::ops::{
     find_duplicates, inspect_system_maintenance, scan_junk_artifacts, DuplicateScanReport,
@@ -173,6 +175,34 @@ pub fn dispatch_command(cmd: &str, payload: &Value) -> Value {
             let res: Result<LockHunterReport, _> = inspect_file_locks(path);
             to_api_value(res)
         }
+        "elevated_inspect_locks" => {
+            let path = payload
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or(".");
+            let res: Result<LockHunterReport, _> = elevated_inspect_file_locks(path);
+            to_api_value(res)
+        }
+        "close_lock_handles" => {
+            let pid = payload.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let path = payload
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or(".");
+            to_api_value(close_process_handles(pid, path))
+        }
+        "elevated_close_handles" => {
+            let pid = payload.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let path = payload
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or(".");
+            to_api_value(elevated_close_process_handles(pid, path))
+        }
+        "elevated_kill_process" => {
+            let pid = payload.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            to_api_value(elevated_kill_process(pid))
+        }
         "schedule_boot_delete" => {
             let path = payload
                 .get("path")
@@ -186,6 +216,13 @@ pub fn dispatch_command(cmd: &str, payload: &Value) -> Value {
                 .and_then(|v| v.as_str())
                 .unwrap_or_default();
             to_api_value(safe_eject_drive(drive))
+        }
+        "elevated_eject_drive" => {
+            let drive = payload
+                .get("drive")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            to_api_value(elevated_safe_eject_drive(drive))
         }
         "compare_sync" => {
             let left = payload

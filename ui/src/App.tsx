@@ -680,14 +680,20 @@ export function App() {
   };
 
   // 檔案總管就地 LockHunter Modal 處理函式
+  const [lockModalElevated, setLockModalElevated] = useState(false);
+
   const openLockModal = async (targetPath: string) => {
     setLockModalPath(targetPath);
+    setLockModalElevated(false);
     setLockModalOpen(true);
     setLockModalLoading(true);
     setLockModalReport(null);
     try {
       const report = await keeperApi.inspectLocks(targetPath);
       setLockModalReport(report);
+      if (report.is_elevated) {
+        setLockModalElevated(true);
+      }
     } catch (err) {
       notifyError(err);
     } finally {
@@ -695,12 +701,18 @@ export function App() {
     }
   };
 
-  const refreshLockModal = async () => {
+  const refreshLockModal = async (forceElevated?: boolean) => {
     if (!lockModalPath) return;
+    const useElevated = forceElevated ?? lockModalElevated;
     setLockModalLoading(true);
     try {
-      const report = await keeperApi.inspectLocks(lockModalPath);
+      const report = useElevated
+        ? await keeperApi.elevatedInspectLocks(lockModalPath)
+        : await keeperApi.inspectLocks(lockModalPath);
       setLockModalReport(report);
+      if (report.is_elevated) {
+        setLockModalElevated(true);
+      }
     } catch (err) {
       notifyError(err);
     } finally {
@@ -708,11 +720,28 @@ export function App() {
     }
   };
 
-  const handleKillLockProcess = async (pid: number) => {
+  const handleCloseLockHandles = async (pid: number, forceElevated?: boolean) => {
+    if (!lockModalPath) return;
+    const useElevated = forceElevated ?? lockModalElevated;
     try {
-      const msg = await keeperApi.killProcess(pid);
+      const msg = useElevated
+        ? await keeperApi.elevatedCloseHandles(pid, lockModalPath)
+        : await keeperApi.closeLockHandles(pid, lockModalPath);
       notifyStatus(msg);
-      await refreshLockModal();
+      await refreshLockModal(useElevated);
+    } catch (err) {
+      notifyError(err);
+    }
+  };
+
+  const handleKillLockProcess = async (pid: number, forceElevated?: boolean) => {
+    const useElevated = forceElevated ?? lockModalElevated;
+    try {
+      const msg = useElevated
+        ? await keeperApi.elevatedKillProcess(pid)
+        : await keeperApi.killProcess(pid);
+      notifyStatus(msg);
+      await refreshLockModal(useElevated);
     } catch (err) {
       notifyError(err);
     }
@@ -728,16 +757,48 @@ export function App() {
   const [safeEjectModalReport, setSafeEjectModalReport] =
     useState<SafeEjectReport | null>(null);
 
-  const handleSafeEjectDrive = async (drivePath: string) => {
+  const handleSafeEjectDrive = async (drivePath: string, forceElevated?: boolean) => {
+    const useElevated = forceElevated ?? lockModalElevated;
     try {
       setEjectingDrive(drivePath);
-      const rep = await keeperApi.ejectDrive(drivePath);
+      const rep = useElevated
+        ? await keeperApi.elevatedEjectDrive(drivePath)
+        : await keeperApi.ejectDrive(drivePath);
       setSafeEjectModalReport(rep);
-      notifyStatus(rep.message);
-      if (lockModalOpen) {
-        await refreshLockModal();
+      if (rep.is_elevated) {
+        setLockModalElevated(true);
       }
-      await keeperApi.getDrives().then(setDrives).catch(() => {});
+      if (rep.safe_to_unplug) {
+        notifyStatus(rep.message);
+      } else {
+        notifyError(rep.message);
+      }
+      if (rep.pnp_ejected) {
+        // 已從 PnP 總線移除，關閉 LockHunter Modal 並切離該磁碟以免重新觸發讀取錯誤
+        setLockModalOpen(false);
+        setLockModalReport(null);
+        const nextDrives = await keeperApi.getDrives().catch(() => [] as DriveInfo[]);
+        if (nextDrives.length > 0) {
+          setDrives(nextDrives);
+          const prefix = `${rep.drive_letter}:`;
+          if (currentPath.toUpperCase().startsWith(prefix)) {
+            const fallback = nextDrives.find(
+              (d) => !d.mount_point.toUpperCase().startsWith(prefix)
+            );
+            if (fallback) {
+              loadDirectory(fallback.mount_point);
+            }
+          }
+        }
+      } else if (lockModalOpen && lockModalReport && rep.blocking_processes) {
+        // 避免立即呼叫 WalkDir 重新掛載已 dismount 的磁碟區，直接更新阻擋清單
+        setLockModalReport({
+          ...lockModalReport,
+          is_locked: rep.blocking_processes.length > 0,
+          locking_processes: rep.blocking_processes,
+          is_elevated: rep.is_elevated ?? lockModalReport.is_elevated,
+        });
+      }
     } catch (err) {
       notifyError(err);
     } finally {
@@ -3506,7 +3567,7 @@ export function App() {
           onClick={() => setLockModalOpen(false)}
         >
           <div
-            className="w-full max-w-2xl bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl flex flex-col max-h-[85vh] overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+            className="w-full max-w-3xl bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl flex flex-col max-h-[85vh] overflow-hidden animate-in fade-in zoom-in-95 duration-150"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Modal 標題列 */}
@@ -3518,8 +3579,14 @@ export function App() {
                 <div className="min-w-0">
                   <h3 className="font-semibold text-sm text-white flex items-center gap-2">
                     <span>{t("LockHunter 解鎖")}</span>
-                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 font-normal">
-                      Modal
+                    <span
+                      className={`text-[11px] px-2 py-0.5 rounded-full font-normal ${
+                        lockModalReport?.is_elevated
+                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                          : 'bg-slate-800 text-slate-300'
+                      }`}
+                    >
+                      {lockModalReport?.is_elevated ? t("管理員權限") : t("標準權限")}
                     </span>
                   </h3>
                   <div
@@ -3532,8 +3599,19 @@ export function App() {
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
+                {!lockModalReport?.is_elevated && (
+                  <button
+                    onClick={() => refreshLockModal(true)}
+                    disabled={lockModalLoading}
+                    className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-xs font-medium disabled:opacity-40 transition-colors flex items-center gap-1.5 whitespace-nowrap"
+                    title={t("以系統管理員權限深度掃描系統服務與提權行程")}
+                  >
+                    <ShieldAlert className="w-3.5 h-3.5" />
+                    <span>{t("系統管理員掃描")}</span>
+                  </button>
+                )}
                 <button
-                  onClick={refreshLockModal}
+                  onClick={() => refreshLockModal()}
                   disabled={lockModalLoading}
                   className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 disabled:opacity-40 transition-colors"
                   title={t("重新整理")}
@@ -3650,29 +3728,58 @@ export function App() {
                                 {lp.app_type}
                               </td>
                               <td className="py-2.5 px-3 text-slate-300">
-                                {tx(lp.lock_reason)}
+                                <div>{tx(lp.lock_reason)}</div>
+                                {lp.locked_paths && lp.locked_paths.length > 0 && (
+                                  <div className="mt-1 space-y-0.5">
+                                    {lp.locked_paths.slice(0, 3).map((p, idx) => (
+                                      <div
+                                        key={idx}
+                                        className="text-[11px] font-mono text-cyan-300/90 truncate max-w-[260px]"
+                                        title={p}
+                                      >
+                                        • {p}
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
                               </td>
                               <td className="py-2.5 px-3 text-right">
                                 {lp.pid === 4 ? (
                                   <button
                                     disabled={ejectingDrive !== null}
                                     onClick={() =>
-                                      handleSafeEjectDrive(lockModalReport.target_path)
+                                      handleSafeEjectDrive(
+                                        lockModalReport.target_path,
+                                        !lockModalReport.is_elevated
+                                      )
                                     }
-                                    className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs shadow-sm transition-colors flex items-center gap-1 ml-auto"
+                                    className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs shadow-sm transition-colors flex items-center gap-1 ml-auto whitespace-nowrap"
                                   >
                                     <Disc className={`w-3.5 h-3.5 ${ejectingDrive ? 'animate-spin' : ''}`} />
                                     <span>{t("安全卸載並彈出")}</span>
                                   </button>
                                 ) : (
-                                  <button
-                                    onClick={() =>
-                                      handleKillLockProcess(lp.pid)
-                                    }
-                                    className="px-2.5 py-1 rounded-lg bg-rose-500 hover:bg-rose-400 text-white font-semibold text-xs shadow-sm transition-colors"
-                                  >
-                                    {t("強制終止並解鎖")}
-                                  </button>
+                                  <div className="flex items-center justify-end gap-1.5">
+                                    {lp.can_close_handles && (
+                                      <button
+                                        onClick={() =>
+                                          handleCloseLockHandles(lp.pid)
+                                        }
+                                        className="px-2.5 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs shadow-sm transition-colors whitespace-nowrap"
+                                        title={t("僅關閉該行程佔用的檔案/磁碟句柄，不終止程式")}
+                                      >
+                                        {t("釋放句柄")}
+                                      </button>
+                                    )}
+                                    <button
+                                      onClick={() =>
+                                        handleKillLockProcess(lp.pid)
+                                      }
+                                      className="px-2.5 py-1.5 rounded-lg bg-rose-500 hover:bg-rose-400 text-white font-semibold text-xs shadow-sm transition-colors whitespace-nowrap"
+                                    >
+                                      {t("強制終止")}
+                                    </button>
+                                  </div>
                                 )}
                               </td>
                             </tr>
@@ -3707,22 +3814,34 @@ export function App() {
             </div>
 
             {/* Modal 底端動作列 */}
-            <div className="p-3 border-t border-slate-800 bg-slate-900/90 flex items-center justify-between shrink-0">
-              <div>
+            <div className="p-3 border-t border-slate-800 bg-slate-900/90 flex items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-2 flex-wrap">
                 {isDriveTarget(lockModalReport?.target_path) && (
-                  <button
-                    disabled={ejectingDrive !== null}
-                    onClick={() => handleSafeEjectDrive(lockModalReport!.target_path)}
-                    className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs flex items-center gap-1.5 shadow-sm transition-colors"
-                  >
-                    <Disc className={`w-3.5 h-3.5 ${ejectingDrive ? 'animate-spin' : ''}`} />
-                    <span>{ejectingDrive ? t("正在安全卸載...") : t("⏏️ 安全彈出外接硬碟 (Safe Eject)")}</span>
-                  </button>
+                  <>
+                    <button
+                      disabled={ejectingDrive !== null}
+                      onClick={() => handleSafeEjectDrive(lockModalReport!.target_path)}
+                      className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs flex items-center gap-1.5 shadow-sm transition-colors whitespace-nowrap"
+                    >
+                      <Disc className={`w-3.5 h-3.5 ${ejectingDrive ? 'animate-spin' : ''}`} />
+                      <span>{ejectingDrive ? t("正在安全卸載...") : t("⏏️ 安全彈出外接硬碟 (Safe Eject)")}</span>
+                    </button>
+                    {!lockModalReport?.is_elevated && (
+                      <button
+                        disabled={ejectingDrive !== null}
+                        onClick={() => handleSafeEjectDrive(lockModalReport!.target_path, true)}
+                        className="px-3 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 font-semibold text-xs flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                      >
+                        <ShieldAlert className="w-3.5 h-3.5" />
+                        <span>{t("提權安全彈出")}</span>
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
               <button
                 onClick={() => setLockModalOpen(false)}
-                className="px-4 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 font-medium transition-colors"
+                className="px-4 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 font-medium transition-colors whitespace-nowrap"
               >
                 {t("關閉")}
               </button>
@@ -3738,29 +3857,36 @@ export function App() {
           onClick={() => setSafeEjectModalReport(null)}
         >
           <div
-            className="w-full max-w-xl bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+            className="w-full max-w-2xl bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl flex flex-col max-h-[88vh] overflow-hidden animate-in fade-in zoom-in-95 duration-150"
             onClick={(e) => e.stopPropagation()}
           >
             {/* 標題列 */}
             <div className="p-4 border-b border-slate-800 flex items-center justify-between gap-3 bg-slate-900/90 shrink-0">
-              <div className="flex items-center gap-2.5">
+              <div className="flex items-center gap-2.5 min-w-0">
                 <div
                   className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
                     safeEjectModalReport.safe_to_unplug
                       ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
-                      : 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
+                      : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
                   }`}
                 >
-                  <ShieldCheck className="w-5 h-5" />
+                  {safeEjectModalReport.safe_to_unplug ? (
+                    <ShieldCheck className="w-5 h-5" />
+                  ) : (
+                    <AlertTriangle className="w-5 h-5" />
+                  )}
                 </div>
-                <div>
+                <div className="min-w-0">
                   <h3 className="font-semibold text-sm text-white">
                     {t("外接硬碟安全彈出與卸載報告")}
                   </h3>
-                  <div className="text-[11px] text-slate-400 font-mono">
+                  <div className="text-[11px] text-slate-400 font-mono truncate">
                     {t("磁碟代號：{letter}:", {
                       letter: safeEjectModalReport.drive_letter,
                     })}
+                    {safeEjectModalReport.eject_target_pnp_id
+                      ? ` · ${safeEjectModalReport.eject_target_pnp_id}`
+                      : ''}
                   </div>
                 </div>
               </div>
@@ -3773,32 +3899,61 @@ export function App() {
             </div>
 
             {/* 內容區 */}
-            <div className="p-5 space-y-4">
+            <div className="p-5 space-y-4 overflow-y-auto flex-1">
               <div
                 className={`p-4 rounded-xl border ${
                   safeEjectModalReport.safe_to_unplug
                     ? 'bg-emerald-950/30 border-emerald-800/60 text-emerald-200'
-                    : 'bg-amber-950/30 border-amber-800/60 text-amber-200'
+                    : 'bg-rose-950/30 border-rose-800/60 text-rose-200'
                 }`}
               >
-                <div className="font-semibold text-sm text-white flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <div className="font-semibold text-sm text-white flex items-start gap-2">
+                  {safeEjectModalReport.safe_to_unplug ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                  ) : (
+                    <XCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                  )}
                   <span>{tx(safeEjectModalReport.message)}</span>
                 </div>
               </div>
 
               {/* 指標卡片 */}
-              <div className="grid grid-cols-3 gap-2.5 text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
                 <div className="bg-slate-950/60 p-2.5 rounded-xl border border-slate-800">
                   <div className="text-slate-400 text-[11px] mb-1">
                     {t("快取排清 (Flush)")}
                   </div>
-                  <div className="font-semibold text-emerald-400 flex items-center gap-1">
-                    <Check className="w-3.5 h-3.5" />
+                  <div
+                    className={`font-semibold flex items-center gap-1 ${
+                      safeEjectModalReport.flush_succeeded ? 'text-emerald-400' : 'text-rose-400'
+                    }`}
+                  >
+                    {safeEjectModalReport.flush_succeeded ? (
+                      <Check className="w-3.5 h-3.5" />
+                    ) : (
+                      <XCircle className="w-3.5 h-3.5" />
+                    )}
                     <span>
-                      {safeEjectModalReport.flush_succeeded
-                        ? t("成功落盤")
-                        : t("已排清")}
+                      {safeEjectModalReport.flush_succeeded ? t("成功落盤") : t("未完成")}
+                    </span>
+                  </div>
+                </div>
+                <div className="bg-slate-950/60 p-2.5 rounded-xl border border-slate-800">
+                  <div className="text-slate-400 text-[11px] mb-1">
+                    {t("卷冊鎖定 (Lock)")}
+                  </div>
+                  <div
+                    className={`font-semibold flex items-center gap-1 ${
+                      safeEjectModalReport.lock_succeeded ? 'text-emerald-400' : 'text-amber-400'
+                    }`}
+                  >
+                    {safeEjectModalReport.lock_succeeded ? (
+                      <Check className="w-3.5 h-3.5" />
+                    ) : (
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {safeEjectModalReport.lock_succeeded ? t("已獨佔鎖定") : t("仍有佔用")}
                     </span>
                   </div>
                 </div>
@@ -3806,41 +3961,133 @@ export function App() {
                   <div className="text-slate-400 text-[11px] mb-1">
                     {t("卷冊卸載 (Dismount)")}
                   </div>
-                  <div className="font-semibold text-emerald-400 flex items-center gap-1">
-                    <Check className="w-3.5 h-3.5" />
+                  <div
+                    className={`font-semibold flex items-center gap-1 ${
+                      safeEjectModalReport.dismount_succeeded ? 'text-emerald-400' : 'text-rose-400'
+                    }`}
+                  >
+                    {safeEjectModalReport.dismount_succeeded ? (
+                      <Check className="w-3.5 h-3.5" />
+                    ) : (
+                      <XCircle className="w-3.5 h-3.5" />
+                    )}
                     <span>
-                      {safeEjectModalReport.dismount_succeeded
-                        ? t("成功中斷")
-                        : t("已卸載")}
+                      {safeEjectModalReport.dismount_succeeded ? t("成功中斷") : t("未卸載")}
                     </span>
                   </div>
                 </div>
                 <div className="bg-slate-950/60 p-2.5 rounded-xl border border-slate-800">
                   <div className="text-slate-400 text-[11px] mb-1">
-                    {t("開機保護分區")}
+                    {t("PnP 總線退出")}
                   </div>
                   <div
                     className={`font-semibold flex items-center gap-1 ${
-                      safeEjectModalReport.has_system_partition
-                        ? 'text-amber-400'
-                        : 'text-slate-300'
+                      safeEjectModalReport.pnp_ejected
+                        ? 'text-emerald-400'
+                        : safeEjectModalReport.has_system_partition
+                          ? 'text-amber-400'
+                          : 'text-rose-400'
                     }`}
                   >
+                    {safeEjectModalReport.pnp_ejected ? (
+                      <Check className="w-3.5 h-3.5" />
+                    ) : (
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                    )}
                     <span>
-                      {safeEjectModalReport.has_system_partition
-                        ? t("含有開機分區")
-                        : t("無開機分區")}
+                      {safeEjectModalReport.pnp_ejected
+                        ? t("裝置已停止")
+                        : safeEjectModalReport.has_system_partition
+                          ? t("含開機分區")
+                          : t("遭到拒絕")}
                     </span>
                   </div>
                 </div>
               </div>
+
+              {/* 偵測到的阻擋行程 */}
+              {!safeEjectModalReport.safe_to_unplug &&
+                safeEjectModalReport.blocking_processes &&
+                safeEjectModalReport.blocking_processes.length > 0 && (
+                  <div className="border border-rose-800/50 rounded-xl overflow-hidden bg-slate-950">
+                    <div className="px-3 py-2 bg-rose-950/40 border-b border-rose-800/40 text-xs font-semibold text-rose-200">
+                      {t("偵測到正在阻擋安全退出的行程 / 句柄：")}
+                    </div>
+                    <div className="divide-y divide-slate-800/60">
+                      {safeEjectModalReport.blocking_processes.map((bp) => (
+                        <div
+                          key={bp.pid}
+                          className="p-2.5 flex items-center justify-between gap-2 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-semibold text-white">
+                              {bp.process_name}{' '}
+                              <span className="font-mono text-amber-300">
+                                (PID {bp.pid})
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-400 truncate">
+                              {tx(bp.lock_reason)}
+                            </div>
+                          </div>
+                          {bp.pid !== 4 && (
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {bp.can_close_handles && (
+                                <button
+                                  onClick={async () => {
+                                    try {
+                                      const driveRoot = `${safeEjectModalReport.drive_letter}:\\`;
+                                      const msg = safeEjectModalReport.is_elevated
+                                        ? await keeperApi.elevatedCloseHandles(bp.pid, driveRoot)
+                                        : await keeperApi.closeLockHandles(bp.pid, driveRoot);
+                                      notifyStatus(msg);
+                                      await handleSafeEjectDrive(
+                                        driveRoot,
+                                        safeEjectModalReport.is_elevated
+                                      );
+                                    } catch (err) {
+                                      notifyError(err);
+                                    }
+                                  }}
+                                  className="px-2.5 py-1 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold whitespace-nowrap"
+                                >
+                                  {t("釋放並重試")}
+                                </button>
+                              )}
+                              <button
+                                onClick={async () => {
+                                  try {
+                                    const driveRoot = `${safeEjectModalReport.drive_letter}:\\`;
+                                    const msg = safeEjectModalReport.is_elevated
+                                      ? await keeperApi.elevatedKillProcess(bp.pid)
+                                      : await keeperApi.killProcess(bp.pid);
+                                    notifyStatus(msg);
+                                    await handleSafeEjectDrive(
+                                      driveRoot,
+                                      safeEjectModalReport.is_elevated
+                                    );
+                                  } catch (err) {
+                                    notifyError(err);
+                                  }
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-rose-500 hover:bg-rose-400 text-white font-semibold whitespace-nowrap"
+                              >
+                                {t("強制終止")}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
               {/* 條列式診斷與建議 */}
               {safeEjectModalReport.advisory.length > 0 && (
                 <div className="space-y-2 bg-slate-950/80 p-3.5 rounded-xl border border-slate-800 text-xs">
                   <div className="text-slate-300 font-semibold mb-1 flex items-center gap-1.5">
                     <BookOpen className="w-3.5 h-3.5 text-cyan-400" />
-                    <span>{t("深度診斷與安心拔除指引：")}</span>
+                    <span>{t("深度診斷與指引：")}</span>
                   </div>
                   {safeEjectModalReport.advisory.map((adv, idx) => (
                     <div
@@ -3856,13 +4103,51 @@ export function App() {
             </div>
 
             {/* 底端按鈕 */}
-            <div className="p-3 border-t border-slate-800 bg-slate-900/90 flex justify-end shrink-0">
-              <button
-                onClick={() => setSafeEjectModalReport(null)}
-                className="px-5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs shadow-md transition-colors"
-              >
-                {t("已了解，可安心拔除外接硬碟")}
-              </button>
+            <div className="p-3 border-t border-slate-800 bg-slate-900/90 flex items-center justify-end gap-2 shrink-0">
+              {!safeEjectModalReport.safe_to_unplug ? (
+                <>
+                  <button
+                    disabled={ejectingDrive !== null}
+                    onClick={() =>
+                      handleSafeEjectDrive(
+                        `${safeEjectModalReport.drive_letter}:\\`,
+                        false
+                      )
+                    }
+                    className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs transition-colors whitespace-nowrap"
+                  >
+                    {t("重試安全彈出")}
+                  </button>
+                  {!safeEjectModalReport.is_elevated && (
+                    <button
+                      disabled={ejectingDrive !== null}
+                      onClick={() =>
+                        handleSafeEjectDrive(
+                          `${safeEjectModalReport.drive_letter}:\\`,
+                          true
+                        )
+                      }
+                      className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs transition-colors flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <ShieldAlert className="w-3.5 h-3.5" />
+                      <span>{t("以系統管理員權限重試彈出")}</span>
+                    </button>
+                  )}
+                  <button
+                    onClick={() => setSafeEjectModalReport(null)}
+                    className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium text-xs transition-colors"
+                  >
+                    {t("關閉")}
+                  </button>
+                </>
+              ) : (
+                <button
+                  onClick={() => setSafeEjectModalReport(null)}
+                  className="px-5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs shadow-md transition-colors"
+                >
+                  {t("已了解，可安心拔除外接硬碟")}
+                </button>
+              )}
             </div>
           </div>
         </div>

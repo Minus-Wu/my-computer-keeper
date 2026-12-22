@@ -319,6 +319,9 @@ export interface LockingProcessInfo {
   exe_path: string;
   lock_reason: string;
   restartable: boolean;
+  locked_handles?: number[];
+  locked_paths?: string[];
+  can_close_handles?: boolean;
 }
 
 export interface LockHunterReport {
@@ -329,6 +332,8 @@ export interface LockHunterReport {
   scanned_files_count: number;
   locking_processes: LockingProcessInfo[];
   advisory_notes: string[];
+  is_elevated?: boolean;
+  access_denied_processes?: number;
 }
 
 export type CompareMode = 'time_and_size' | 'blake3_hash';
@@ -467,6 +472,13 @@ export interface SafeEjectReport {
   veto_reason: string | null;
   message: string;
   advisory: string[];
+  lock_succeeded?: boolean;
+  is_elevated?: boolean;
+  requires_elevation?: boolean;
+  eject_target_pnp_id?: string | null;
+  veto_type?: number | null;
+  veto_name?: string | null;
+  blocking_processes?: LockingProcessInfo[];
 }
 
 export type VhdxCompactState =
